@@ -7,7 +7,7 @@ imgaug==0.4.0
 ipdb==0.13.13
 loralib==0.1.2
 matplotlib==3.10.3
-numpy==1.23.0
+numpy>=1.23.0
 opencv_python==4.11.0.86
 pandas==2.3.0
 Pillow==11.2.1
