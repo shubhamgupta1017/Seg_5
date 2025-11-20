@@ -27,10 +27,10 @@ def build_model(args):
     matcher = build_matcher(args, num_classes=num_classes)
 
     # prepare weight dict
-    losses = ['labels', 'boxes']
+    losses = ['labels', 'boxes', 'ciou']
     weight_dict = {'loss_ce': args.cls_loss_coef,
                    'loss_bbox': args.bbox_loss_coef,
-                   'loss_giou': args.giou_loss_coef}
+                   'loss_ciou': args.giou_loss_coef}
 
     weight_dict.update({"loss_mask": args.mask_loss_coef,
                         "loss_dice": args.dice_loss_coef,
