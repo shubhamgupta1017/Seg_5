@@ -9,8 +9,116 @@ from misc import (nested_tensor_from_tensor_list,
 from models.GroundingDINO.segmentation import (dice_loss, sigmoid_focal_loss)
 
 from einops import rearrange
+import math
 
+# -----------------------
+# Helper functions: elementwise IoU, DIoU, CIoU
+# -----------------------
+def _area(boxes):
+    # boxes: (..., 4) in xyxy
+    w = (boxes[..., 2] - boxes[..., 0]).clamp(min=0)
+    h = (boxes[..., 3] - boxes[..., 1]).clamp(min=0)
+    return w * h
 
+def _intersection_and_union(boxes1, boxes2, eps=1e-7):
+    # boxes1, boxes2: (N,4) in xyxy, compute intersection area and union area elementwise
+    x1 = torch.max(boxes1[..., 0], boxes2[..., 0])
+    y1 = torch.max(boxes1[..., 1], boxes2[..., 1])
+    x2 = torch.min(boxes1[..., 2], boxes2[..., 2])
+    y2 = torch.min(boxes1[..., 3], boxes2[..., 3])
+
+    inter_w = (x2 - x1).clamp(min=0)
+    inter_h = (y2 - y1).clamp(min=0)
+    inter = inter_w * inter_h
+
+    area1 = _area(boxes1)
+    area2 = _area(boxes2)
+    union = area1 + area2 - inter
+    union = union.clamp(min=eps)
+    return inter, union
+
+def elementwise_iou(boxes1, boxes2, eps=1e-7):
+    inter, union = _intersection_and_union(boxes1, boxes2, eps=eps)
+    return inter / union
+
+def elementwise_diou(boxes1, boxes2, eps=1e-7):
+    """
+    DIoU for elementwise pairs (boxes1[i] vs boxes2[i]).
+    Returns DIoU value in [ -inf, 1 ] per element.
+    """
+    iou = elementwise_iou(boxes1, boxes2, eps=eps)
+
+    # centers
+    cx1 = (boxes1[..., 0] + boxes1[..., 2]) * 0.5
+    cy1 = (boxes1[..., 1] + boxes1[..., 3]) * 0.5
+    cx2 = (boxes2[..., 0] + boxes2[..., 2]) * 0.5
+    cy2 = (boxes2[..., 1] + boxes2[..., 3]) * 0.5
+
+    center_dist_sq = (cx1 - cx2) ** 2 + (cy1 - cy2) ** 2
+
+    # smallest enclosing box C
+    x1 = torch.min(boxes1[..., 0], boxes2[..., 0])
+    y1 = torch.min(boxes1[..., 1], boxes2[..., 1])
+    x2 = torch.max(boxes1[..., 2], boxes2[..., 2])
+    y2 = torch.max(boxes1[..., 3], boxes2[..., 3])
+
+    c_w = (x2 - x1).clamp(min=eps)
+    c_h = (y2 - y1).clamp(min=eps)
+    c_diag_sq = c_w ** 2 + c_h ** 2
+
+    # DIoU
+    diou = iou - (center_dist_sq / c_diag_sq).clamp(min=0)
+    return diou
+
+def elementwise_ciou(boxes1, boxes2, eps=1e-7):
+    """
+    CIoU for elementwise pairs (boxes1[i] vs boxes2[i]).
+    CIoU = IoU - (center_dist_sq / c_diag_sq) - alpha * v
+    where v measures aspect ratio consistency and alpha is a positive weight.
+    """
+    iou = elementwise_iou(boxes1, boxes2, eps=eps)
+
+    # centers
+    cx1 = (boxes1[..., 0] + boxes1[..., 2]) * 0.5
+    cy1 = (boxes1[..., 1] + boxes1[..., 3]) * 0.5
+    cx2 = (boxes2[..., 0] + boxes2[..., 2]) * 0.5
+    cy2 = (boxes2[..., 1] + boxes2[..., 3]) * 0.5
+
+    center_dist_sq = (cx1 - cx2) ** 2 + (cy1 - cy2) ** 2
+
+    # smallest enclosing box C
+    x1 = torch.min(boxes1[..., 0], boxes2[..., 0])
+    y1 = torch.min(boxes1[..., 1], boxes2[..., 1])
+    x2 = torch.max(boxes1[..., 2], boxes2[..., 2])
+    y2 = torch.max(boxes1[..., 3], boxes2[..., 3])
+
+    c_w = (x2 - x1).clamp(min=eps)
+    c_h = (y2 - y1).clamp(min=eps)
+    c_diag_sq = c_w ** 2 + c_h ** 2
+
+    # DIoU base term
+    diou_term = (center_dist_sq / c_diag_sq).clamp(min=0)
+
+    # aspect ratio consistency term v
+    w1 = (boxes1[..., 2] - boxes1[..., 0]).clamp(min=eps)
+    h1 = (boxes1[..., 3] - boxes1[..., 1]).clamp(min=eps)
+    w2 = (boxes2[..., 2] - boxes2[..., 0]).clamp(min=eps)
+    h2 = (boxes2[..., 3] - boxes2[..., 1]).clamp(min=eps)
+
+    # avoid division by zero and numerically unsafe arctan by clamping
+    atan1 = torch.atan(w1 / h1)
+    atan2 = torch.atan(w2 / h2)
+    v = (4.0 / (math.pi ** 2)) * (atan1 - atan2) ** 2
+
+    # alpha weight
+    with torch.no_grad():
+        alpha = v / ((1.0 - iou).clamp(min=eps) + v)
+    ciou = iou - diou_term - alpha * v
+    return ciou
+
+# -----------------------
+# SetCriterion class
+# -----------------------
 class SetCriterion(nn.Module):
     """ This class computes the loss for ReferFormer.
     The process happens in two steps:
@@ -98,10 +206,22 @@ class SetCriterion(nn.Module):
         losses = {}
         losses['loss_bbox'] = loss_bbox.sum() / num_boxes
 
-        loss_giou = 1 - torch.diag(box_ops.generalized_box_iou(
-            box_ops.box_cxcywh_to_xyxy(src_boxes),
-            box_ops.box_cxcywh_to_xyxy(target_boxes)))
-        losses['loss_giou'] = loss_giou.sum() / num_boxes
+        # convert to xyxy for IoU variants
+        src_xyxy = box_ops.box_cxcywh_to_xyxy(src_boxes)
+        tgt_xyxy = box_ops.box_cxcywh_to_xyxy(target_boxes)
+
+        # DIoU (used as replacement for previous GIoU by default)
+        diou_vals = elementwise_diou(src_xyxy, tgt_xyxy)
+        loss_diou = (1.0 - diou_vals).sum() / num_boxes
+        # Keep the same logging key 'loss_giou' so existing training configs remain compatible.
+        losses['loss_giou'] = loss_diou
+
+        # Optionally compute CIoU if user provided a weight for it in weight_dict
+        if 'loss_ciou' in self.weight_dict:
+            ciou_vals = elementwise_ciou(src_xyxy, tgt_xyxy)
+            loss_ciou = (1.0 - ciou_vals).sum() / num_boxes
+            losses['loss_ciou'] = loss_ciou
+
         return losses
 
 
@@ -221,4 +341,3 @@ class SetCriterion(nn.Module):
                 losses.update(l_dict)
 
         return losses
-
